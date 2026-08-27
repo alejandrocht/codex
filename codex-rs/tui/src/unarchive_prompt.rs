@@ -57,7 +57,8 @@ pub(crate) async fn run_unarchive_prompt(
             | TuiEvent::Draw
             | TuiEvent::Resize(_)
             | TuiEvent::Resume
-            | TuiEvent::FocusGained => {}
+            | TuiEvent::FocusGained
+            | TuiEvent::Mouse(_) => {}
             TuiEvent::FocusLost => continue,
         }
         guard.draw(&screen)?;

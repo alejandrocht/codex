@@ -31,6 +31,9 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -145,6 +148,13 @@ pub(crate) struct TextArea {
     vim_normal_keymap: VimNormalKeymap,
     vim_operator_keymap: VimOperatorKeymap,
     vim_text_object_keymap: VimTextObjectKeymap,
+    /// In-app mouse text selection: `Some((anchor, active))` while a left-button drag from
+    /// `anchor` is in progress or has just finished with a non-empty range. `active` tracks the
+    /// live end of the drag and always equals `cursor_pos` once set. `None` means no selection —
+    /// a plain click collapses back to `None` rather than a zero-width range (see
+    /// `handle_mouse_event`). This never depends on the terminal's own text selection; the
+    /// composer owns and renders the highlight itself (see `render_lines`' `highlights` param).
+    selection_anchor: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +168,11 @@ struct WrapCache {
 pub(crate) struct TextAreaState {
     /// Index into wrapped lines of the first visible line.
     scroll: u16,
+    /// The screen `Rect` this textarea was drawn into on its most recent render. Stashed here
+    /// (rather than a bespoke field on `ChatComposer`) because mouse events arrive out-of-band
+    /// from rendering and need this to hit-test a click back to a wrapped row/col; `Rect::default()`
+    /// (all zero) before the first render is harmless since no mouse event can target it.
+    area: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +203,7 @@ impl TextArea {
             vim_normal_keymap: defaults.vim_normal,
             vim_operator_keymap: defaults.vim_operator,
             vim_text_object_keymap: defaults.vim_text_object,
+            selection_anchor: None,
         }
     }
 
@@ -553,11 +569,95 @@ impl TextArea {
             return;
         }
         if self.vim_enabled {
+            // Mouse selection can still be made in Vim mode (it renders the same highlight),
+            // but auto-replacing it on keypress here would misfire against Normal-mode commands
+            // (e.g. `x` means "delete under cursor", not "insert the letter x"). Left as a
+            // follow-up: Vim mode gets its own selection-aware operators instead of this.
             self.handle_vim_input(event);
         } else {
+            if let Some(range) = self.selection_range() {
+                let consumed_as_replacement = match event.code {
+                    KeyCode::Backspace | KeyCode::Delete => Some(String::new()),
+                    KeyCode::Char(ch)
+                        if !event
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        Some(ch.to_string())
+                    }
+                    _ => None,
+                };
+                // Any other key (arrows, Home/End, Ctrl/Alt combos, ...) just drops the
+                // now-stale selection and falls through to its normal, unselected behavior
+                // below rather than silently deleting text the user didn't ask to delete.
+                self.selection_anchor = None;
+                if let Some(replacement) = consumed_as_replacement {
+                    self.replace_range(range, &replacement);
+                    return;
+                }
+            }
             let keymap = self.editor_keymap.clone();
             self.input_with_keymap(event, &keymap);
         }
+    }
+
+    /// The current selection as a normalized (start <= end) byte range, or `None` when there is
+    /// no selection: no drag has happened yet, or the drag collapsed back to a single point
+    /// (a plain click, or dragging back onto the anchor).
+    pub(crate) fn selection_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor_pos {
+            return None;
+        }
+        Some(anchor.min(self.cursor_pos)..anchor.max(self.cursor_pos))
+    }
+
+    /// Handles a left-button mouse event forwarded from the terminal for in-app text selection.
+    /// `state` must be the same [`TextAreaState`] most recently passed to this textarea's render
+    /// call, so its cached `area`/`scroll` reflect where this textarea is actually drawn right
+    /// now. Returns whether the caller should request a redraw.
+    pub(crate) fn handle_mouse_event(&mut self, event: MouseEvent, state: &TextAreaState) -> bool {
+        if state.area.width == 0 || state.area.height == 0 {
+            // Never rendered yet (or a zero-size area) — nothing on screen to hit-test against.
+            return false;
+        }
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // A fresh click always starts a brand-new selection, discarding any prior one —
+                // there is no Shift-click-to-extend in this first pass (tracked as a follow-up).
+                let pos = self.position_for_click(event.column, event.row, state);
+                self.selection_anchor = Some(pos);
+                self.set_cursor(pos);
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selection_anchor.is_some() => {
+                let pos = self.position_for_click(event.column, event.row, state);
+                self.set_cursor(pos);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A plain click (down+up with no drag) leaves anchor == cursor_pos; treat that
+                // as "no selection" rather than persisting a zero-width one, so the very next
+                // Backspace deletes one character as usual instead of silently doing nothing.
+                if self.selection_anchor == Some(self.cursor_pos) {
+                    self.selection_anchor = None;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Converts a click's screen coordinates to a source byte offset, using the same
+    /// grapheme-safe wrap math the renderer uses. See [`wrapping::position_for_row_col`].
+    fn position_for_click(&self, column: u16, row: u16, state: &TextAreaState) -> usize {
+        let area = state.area;
+        let local_row = usize::from(row.saturating_sub(area.y));
+        let local_col = usize::from(column.saturating_sub(area.x));
+        let lines = self.wrapped_lines(area.width);
+        let absolute_row = local_row + usize::from(state.scroll);
+        let pos = wrapping::position_for_row_col(&self.text, &lines, area.width, absolute_row, local_col);
+        self.clamp_pos_to_nearest_boundary(pos)
     }
 
     pub fn input_with_keymap(&mut self, event: KeyEvent, keymap: &EditorKeymap) {
@@ -2060,6 +2160,7 @@ impl StatefulWidgetRef for &TextArea {
         let lines = self.wrapped_lines(area.width);
         let scroll = self.effective_scroll(area, &lines, state.scroll);
         state.scroll = scroll;
+        state.area = area;
 
         let start = scroll as usize;
         let end = (scroll + area.height).min(lines.len() as u16) as usize;
@@ -2078,6 +2179,7 @@ impl TextArea {
         let lines = self.wrapped_lines(area.width);
         let scroll = self.effective_scroll(area, &lines, state.scroll);
         state.scroll = scroll;
+        state.area = area;
 
         let start = scroll as usize;
         let end = (scroll + area.height).min(lines.len() as u16) as usize;
@@ -2099,6 +2201,7 @@ impl TextArea {
         let lines = self.wrapped_lines(area.width);
         let scroll = self.effective_scroll(area, &lines, state.scroll);
         state.scroll = scroll;
+        state.area = area;
 
         let start = scroll as usize;
         let end = (scroll + area.height).min(lines.len() as u16) as usize;
@@ -4157,7 +4260,10 @@ mod tests {
         let area = Rect::new(2, 5, 20, 3);
         // Even if an absurd scroll is provided, when content fits the area the
         // effective scroll is 0 and the cursor position matches cursor_pos.
-        let bad_state = TextAreaState { scroll: 999 };
+        let bad_state = TextAreaState {
+            scroll: 999,
+            ..Default::default()
+        };
         let (x1, y1) = t.cursor_pos(area).unwrap();
         let (x2, y2) = t.cursor_pos_with_state(area, bad_state).unwrap();
         assert_eq!((x2, y2), (x1, y1));
@@ -4171,7 +4277,10 @@ mod tests {
         // Put cursor somewhere near the end so it's definitely below the first window.
         t.set_cursor(t.text().len().saturating_sub(2));
         let small_area = Rect::new(0, 0, wrap_width, 2);
-        let state = TextAreaState { scroll: 0 };
+        let state = TextAreaState {
+            scroll: 0,
+            ..Default::default()
+        };
         let (_x, y) = t.cursor_pos_with_state(small_area, state).unwrap();
         assert_eq!(y, small_area.y + small_area.height - 1);
 
@@ -4185,6 +4294,7 @@ mod tests {
         let area = Rect::new(0, 0, wrap_width, 3);
         let state = TextAreaState {
             scroll: lines.saturating_mul(2),
+            ..Default::default()
         };
         let (_x, y) = t.cursor_pos_with_state(area, state).unwrap();
         assert_eq!(y, area.y);
@@ -4549,5 +4659,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn state_at(area: Rect) -> TextAreaState {
+        TextAreaState {
+            area,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mouse_drag_then_backspace_deletes_only_the_selection() {
+        let mut t = ta_with("hello world");
+        let area = Rect::new(0, 0, 80, 1);
+        let state = state_at(area);
+
+        // Drag-select "hello" (bytes 0..5), leaving " world" untouched.
+        t.handle_mouse_event(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0), &state);
+        t.handle_mouse_event(mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, 0), &state);
+        assert_eq!(t.selection_range(), Some(0..5));
+
+        t.input(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.text(), " world");
+        assert_eq!(t.selection_range(), None);
+    }
+
+    #[test]
+    fn mouse_drag_then_typing_replaces_the_selection() {
+        let mut t = ta_with("hello world");
+        let area = Rect::new(0, 0, 80, 1);
+        let state = state_at(area);
+
+        // Drag-select "world" (bytes 6..11).
+        t.handle_mouse_event(mouse_event(MouseEventKind::Down(MouseButton::Left), 6, 0), &state);
+        t.handle_mouse_event(mouse_event(MouseEventKind::Drag(MouseButton::Left), 11, 0), &state);
+        assert_eq!(t.selection_range(), Some(6..11));
+
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello x");
+        assert_eq!(t.selection_range(), None);
+        assert_eq!(t.cursor(), 7);
+    }
+
+    #[test]
+    fn plain_click_leaves_no_selection() {
+        let mut t = ta_with("hello world");
+        let area = Rect::new(0, 0, 80, 1);
+        let state = state_at(area);
+
+        // Down + Up at the same spot with no Drag in between is a plain click, not a selection.
+        t.handle_mouse_event(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 0), &state);
+        t.handle_mouse_event(mouse_event(MouseEventKind::Up(MouseButton::Left), 5, 0), &state);
+        assert_eq!(t.selection_range(), None);
+        assert_eq!(t.cursor(), 5);
+
+        // Backspace with no selection deletes exactly one character, as usual.
+        t.input(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.text(), "hell world");
     }
 }

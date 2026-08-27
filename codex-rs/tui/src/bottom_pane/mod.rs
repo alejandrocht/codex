@@ -795,6 +795,20 @@ impl BottomPane {
         }
     }
 
+    /// Forwards a left-button mouse event for in-app composer text selection.
+    ///
+    /// Only applies while the plain composer is showing (`view_stack` empty) — modal views
+    /// (popups, dialogs) don't get mouse text selection in this first pass; that's tracked as a
+    /// follow-up rather than growing `BottomPaneView` with a `handle_mouse` method here.
+    pub(crate) fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) {
+        if self.view_stack.is_empty() {
+            let needs_redraw = self.composer.handle_mouse_event(event);
+            if needs_redraw {
+                self.frame_requester.schedule_frame();
+            }
+        }
+    }
+
     pub(crate) fn insert_str(&mut self, text: &str) {
         self.composer.insert_str(text);
         self.request_redraw();

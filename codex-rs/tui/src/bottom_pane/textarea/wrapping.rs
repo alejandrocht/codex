@@ -190,6 +190,44 @@ pub(super) fn wrapped_lines(text: &str, width: u16) -> Vec<Range<usize>> {
     lines
 }
 
+/// Inverse of [`cursor_position`]: maps a clicked zero-based visual row/column back to a source
+/// insertion point, walking graphemes the same way [`visible_prefix`]/[`display_width`] do so a
+/// click never lands inside a multi-byte or double-width grapheme (Thai combining marks, CJK,
+/// emoji, ...).
+///
+/// `lines` must come from [`wrapped_lines`] for the display-normalized text and the same width.
+/// `row` is clamped to the last available row (clicks below the last line snap to its end);
+/// `col` beyond a row's visible width snaps to that row's end. Returns a byte offset that is
+/// always a valid grapheme boundary within `text`, suitable for [`super::TextArea::set_cursor`].
+pub(super) fn position_for_row_col(
+    text: &str,
+    lines: &[Range<usize>],
+    width: u16,
+    row: usize,
+    col: usize,
+) -> usize {
+    let Some(last) = lines.len().checked_sub(1) else {
+        return 0;
+    };
+    let line = &lines[row.min(last)];
+    // `line.end` includes a trailing sentinel byte reserved for end-of-line cursor placement
+    // (see the module doc); the actual visible content stops one byte earlier, mirroring
+    // `render_lines`'s `r.end - 1` and `cursor_position`'s use of `visible_prefix` above.
+    let content_end = line.end.saturating_sub(1).max(line.start);
+    let content = &text[line.start..content_end];
+    let width = usize::from(width);
+
+    let mut acc_width = 0usize;
+    for (offset, grapheme) in content.grapheme_indices(true) {
+        let grapheme_width = display_width(grapheme);
+        if acc_width + grapheme_width > col.min(width) {
+            return line.start + offset;
+        }
+        acc_width += grapheme_width;
+    }
+    content_end
+}
+
 /// Maps a source insertion point to a zero-based visual row and column.
 ///
 /// `lines` must come from [`wrapped_lines`] for the display-normalized text and the same width,

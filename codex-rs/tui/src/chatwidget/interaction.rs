@@ -477,6 +477,10 @@ impl ChatWidget {
         self.bottom_pane.handle_paste(text);
     }
 
+    pub(crate) fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) {
+        self.bottom_pane.handle_mouse_event(event);
+    }
+
     // Returns true if caller should skip rendering this frame (a future frame is scheduled).
     pub(crate) fn handle_paste_burst_tick(&mut self, frame_requester: FrameRequester) -> bool {
         if self.bottom_pane.flush_paste_burst_if_due() {

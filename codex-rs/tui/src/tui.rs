@@ -19,7 +19,9 @@ use crossterm::SynchronizedUpdate;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::DisableBracketedPaste;
 use crossterm::event::DisableFocusChange;
+use crossterm::event::DisableMouseCapture;
 use crossterm::event::EnableBracketedPaste;
+use crossterm::event::EnableMouseCapture;
 #[cfg(not(windows))]
 use crossterm::event::EnableFocusChange;
 use crossterm::event::KeyEvent;
@@ -228,6 +230,9 @@ pub fn set_modes() -> Result<()> {
     ensure_virtual_terminal_processing()?;
 
     execute!(stdout(), EnableBracketedPaste)?;
+    // Only click/drag/release reach us (see `TuiEvent::Mouse` doc); scroll wheel keeps working
+    // natively via `EnableAlternateScroll` below and is unaffected by this.
+    execute!(stdout(), EnableMouseCapture)?;
 
     enable_raw_mode()?;
     #[cfg(windows)]
@@ -313,6 +318,9 @@ fn restore_common(
     }
 
     if let Err(err) = execute!(stdout(), DisableBracketedPaste) {
+        first_error.get_or_insert(err);
+    }
+    if let Err(err) = execute!(stdout(), DisableMouseCapture) {
         first_error.get_or_insert(err);
     }
     let _ = execute!(stdout(), DisableFocusChange);
@@ -580,6 +588,12 @@ pub enum TuiEvent {
     FocusGained,
     /// A terminal focus notification indicating that the terminal or tab became inactive.
     FocusLost,
+    /// A raw terminal mouse event (click/drag/release) forwarded for in-app text selection.
+    ///
+    /// Only click/drag/release matter to the composer; `Moved` events with no button held are
+    /// filtered out upstream in [`crate::tui::event_stream`] so idle mouse movement never wakes
+    /// the app loop.
+    Mouse(crossterm::event::MouseEvent),
 }
 
 pub struct Tui {

@@ -1076,6 +1076,13 @@ impl ChatComposer {
             .textarea
             .cursor_pos_with_state(textarea_rect, state)
     }
+    /// Forwards a left-button mouse event to the composer's textarea for in-app text selection.
+    /// Returns whether the caller should request a redraw.
+    pub(crate) fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        let state = *self.draft.textarea_state.borrow();
+        self.draft.textarea.handle_mouse_event(event, &state)
+    }
+
     /// Returns true if the composer currently contains no user-entered input.
     pub(crate) fn is_empty(&self) -> bool {
         self.draft.textarea.is_empty() && !self.draft.is_bash_mode && self.attachments.is_empty()
@@ -4905,6 +4912,12 @@ impl ChatComposer {
                         .into_iter()
                         .map(|range| (range, search_highlight_style)),
                 );
+                // Same reversed-video look as the search highlight above — the standard way a
+                // terminal itself renders a text selection, so this reads as "selected" for
+                // free rather than needing a bespoke color choice.
+                if let Some(range) = self.draft.textarea.selection_range() {
+                    highlights.push((range, search_highlight_style));
+                }
                 if highlights.is_empty() {
                     StatefulWidgetRef::render_ref(
                         &(&self.draft.textarea),

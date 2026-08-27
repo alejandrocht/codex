@@ -26,6 +26,8 @@ use std::task::Context;
 use std::task::Poll;
 
 use crossterm::event::Event;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEventKind;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio_stream::Stream;
@@ -280,6 +282,20 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
             Event::FocusLost => {
                 self.terminal_focused.store(false, Ordering::Relaxed);
                 Some(TuiEvent::FocusLost)
+            }
+            // Only left-button down/drag/up matter for composer text selection. Bare `Moved`
+            // (no button held) and other buttons/scroll are dropped here so idle mouse movement
+            // never wakes the render loop; scroll wheel already reaches the terminal natively
+            // via `EnableAlternateScroll` without needing full mouse capture.
+            Event::Mouse(mouse_event)
+                if matches!(
+                    mouse_event.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left)
+                ) =>
+            {
+                Some(TuiEvent::Mouse(mouse_event))
             }
             _ => None,
         }

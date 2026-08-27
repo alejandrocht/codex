@@ -541,6 +541,7 @@ pub(crate) async fn run_onboarding_app(
                         TuiEvent::Paste(text) => {
                             onboarding_screen.handle_paste(text);
                         }
+                        TuiEvent::Mouse(_) => {}
                         TuiEvent::Draw
                         | TuiEvent::Resume
                         | TuiEvent::Resize(_)

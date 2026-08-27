@@ -1,5 +1,7 @@
 use super::super::TextArea;
 use super::super::TextAreaState;
+use super::cursor_position;
+use super::position_for_row_col;
 use super::visible_prefix;
 use super::wrapped_lines;
 use crate::width::display_width;
@@ -413,4 +415,70 @@ fn ascii_wrapped_rows_fit_and_preserve_cursor_positions() {
             }
         }
     }
+}
+
+#[test]
+fn position_for_row_col_is_the_inverse_of_cursor_position() {
+    // A true byte-for-byte round trip doesn't hold at every position: `cursor_position`
+    // documents that a trailing "overflowing separator" byte (e.g. the space that hangs off
+    // the end of a wrapped line instead of starting the next one) reports the SAME (row, col)
+    // as the next line's first real character — one visual spot, two valid source offsets. A
+    // click there should land on the character the user actually sees, so the real property a
+    // mouse click needs is the weaker, still-meaningful one checked below: clicking at a given
+    // (row, col) lands somewhere that reports that exact (row, col) right back.
+    let text = "the quick brown fox jumps over the lazy dog and then keeps going";
+    let width = 12u16;
+    let lines = wrapped_lines(text, width);
+    for pos in 0..=text.len() {
+        if !text.is_char_boundary(pos) {
+            continue;
+        }
+        let Some((row, col)) = cursor_position(text, &lines, width, pos) else {
+            continue;
+        };
+        let recovered = position_for_row_col(text, &lines, width, row, col);
+        assert_eq!(
+            cursor_position(text, &lines, width, recovered),
+            Some((row, col)),
+            "text={text:?}, width={width}, pos={pos}, row={row}, col={col}, recovered={recovered}"
+        );
+    }
+}
+
+#[test]
+fn position_for_row_col_never_splits_a_wide_grapheme() {
+    // "あ" (U+3042) is a double-width CJK character: display columns 0 and 1 both belong to
+    // the same 3-byte grapheme starting at byte 0. A click on either column must land on
+    // that grapheme's start, never inside its UTF-8 bytes (which would panic on any string
+    // slice built from the result) and never past its end for a same-width click.
+    let text = "あb";
+    let width = 20u16;
+    let lines = wrapped_lines(text, width);
+    for col in 0..=1 {
+        let pos = position_for_row_col(text, &lines, width, 0, col);
+        assert_eq!(
+            pos, 0,
+            "col={col} should land before the wide grapheme, got byte {pos}"
+        );
+        assert!(text.is_char_boundary(pos), "pos={pos} is mid-grapheme");
+    }
+    // Column 2 is past "あ"'s 2-cell width, so it lands on "b" right after it.
+    assert_eq!(position_for_row_col(text, &lines, width, 0, 2), 3);
+}
+
+#[test]
+fn position_for_row_col_clamps_rows_and_columns_past_the_end() {
+    let text = "short line";
+    let width = 40u16;
+    let lines = wrapped_lines(text, width);
+
+    // A click far below the last line still lands somewhere valid (no panic, no
+    // out-of-bounds byte offset) — it snaps to the last line's own content.
+    let past_last_row = position_for_row_col(text, &lines, width, 50, 0);
+    assert!(text.is_char_boundary(past_last_row));
+
+    // A click far to the right on a real row lands at that row's end, not off the end of
+    // the whole buffer.
+    let past_last_col = position_for_row_col(text, &lines, width, 0, 500);
+    assert_eq!(past_last_col, text.len());
 }
